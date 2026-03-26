@@ -22,8 +22,8 @@ runs:
       shell: bash
       run: |
         mkdir build && cd build
-        git config --global user.email "you@example.com"
-        git config --global user.name "yourname"
+        git config --global user.email "example@example.com"
+        git config --global user.name "example"
         SANITIZER="${SANITIZER:-none}"
         CMAKE_EXTRA=""
         if [ "$SANITIZER" = "asan" ]; then
