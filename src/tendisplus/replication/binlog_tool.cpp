@@ -14,6 +14,7 @@
 #include "tendisplus/storage/varint.h"
 #include "tendisplus/utils/base64.h"
 #include "tendisplus/utils/param_manager.h"
+#include "tendisplus/utils/string.h"
 #include "tendisplus/utils/time.h"
 
 namespace tendisplus {
@@ -21,7 +22,13 @@ namespace tendisplus {
 // TODO(takenliu) print error to stderr or logfile?
 class BinlogScanner {
  public:
-  enum TOOL_MODE { TEXT_SHOW = 0, BASE64_SHOW, TEXT_SHOW_SCOPE, AOF_SHOW };
+  enum TOOL_MODE {
+    TEXT_SHOW = 0,
+    HEX_SHOW,
+    BASE64_SHOW,
+    TEXT_SHOW_SCOPE,
+    AOF_SHOW
+  };
 
   void init(const tendisplus::ParamManager& pm) {
     _logfile = pm.getString("logfile");
@@ -30,17 +37,22 @@ class BinlogScanner {
     _startPosition = pm.getUint64("start-position", _startPosition);
     _endPosition = pm.getUint64("end-position", _endPosition);
     _mode = TOOL_MODE::TEXT_SHOW;
-    if (pm.getString("mode") == "base64") {
+    const std::string mode = pm.getString("mode");
+    if (mode == "hex") {
+      _mode = TOOL_MODE::HEX_SHOW;
+    } else if (mode == "base64") {
       _mode = TOOL_MODE::BASE64_SHOW;
-    } else if (pm.getString("mode") == "scope") {
+    } else if (mode == "scope") {
       _mode = TOOL_MODE::TEXT_SHOW_SCOPE;
-    } else if (pm.getString("mode") == "aof") {
-      _mode = TOOL_MODE ::AOF_SHOW;
+    } else if (mode == "aof") {
+      _mode = TOOL_MODE::AOF_SHOW;
     }
     _matchKey = pm.getString("match-key", "");
     _matchField = pm.getString("match-field", "");
-    if ((_matchKey != "" || _matchField != "") && _mode != TEXT_SHOW) {
-      std::cout << "param error, match-key and match-filed need mode=text."
+    if ((_matchKey != "" || _matchField != "") && _mode != TEXT_SHOW &&
+        _mode != HEX_SHOW) {
+      std::cout << "param error, match-key and match-field need "
+                   "mode=text|hex."
                 << std::endl;
       exit(-1);
     }
@@ -149,9 +161,14 @@ class BinlogScanner {
                     << opvalue.status().toString() << std::endl;
           return "RecordValue::decode failed.";
         }
+        std::string valueStr;
+        if (_mode == TOOL_MODE::HEX_SHOW) {
+          valueStr = hexlify(opvalue.value().getValue());
+        } else {
+          valueStr = opvalue.value().getValue();
+        }
         std::cout << "  op:" << entry.value().getOpStr() << " key:" << pkey
-                  << " field:" << skey
-                  << " opvalue:" << opvalue.value().getValue() << std::endl;
+                  << " field:" << skey << " opvalue:" << valueStr << std::endl;
       }
     }
     return "";
@@ -174,7 +191,7 @@ class BinlogScanner {
       return "";
     }
 
-    if (_mode == TOOL_MODE::TEXT_SHOW) {
+    if (_mode == TOOL_MODE::TEXT_SHOW || _mode == TOOL_MODE::HEX_SHOW) {
       return scanLogEntries(logkey, logValue, storeId);
     } else if (_mode == TOOL_MODE::BASE64_SHOW) {
       std::string baseKey =
@@ -318,10 +335,11 @@ class BinlogScanner {
 }  // namespace tendisplus
 
 void usage() {
-  std::cerr << "binlog_tool --logfile=binlog.log --mode=text|base64|scope|aof"
+  std::cerr << "binlog_tool --logfile=binlog.log "
+            << "--mode=text|hex|base64|scope|aof"
             << " --start-datetime=1111 --end-datetime=22222"
             << " --start-position=333333 --end-position=55555"
-            << " [--match-key=testKey --match-filed=testFiled]"
+            << " [--match-key=testKey --match-field=testField]"
             << " [--match-key-list=testKey1,testKey2...]"
             << " [--max-key-size=536870912 --max-value-size=536870912]"
             << " [--detail=true/false]" << std::endl;
