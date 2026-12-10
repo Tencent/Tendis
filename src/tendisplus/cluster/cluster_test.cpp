@@ -484,7 +484,8 @@ void waitNodeInfo(const std::vector<std::shared_ptr<ServerEntry>>& servers,
     }
   }
   LOG(INFO) << "waitNodeInfo success, cost time:"
-            << (msSinceEpoch() - start) / 1000 << "s" << " type:" << type;
+            << (msSinceEpoch() - start) / 1000 << "s"
+            << " type:" << type;
 }
 
 void waitConfigEpoch(const std::vector<std::shared_ptr<ServerEntry>>& servers) {
@@ -1717,6 +1718,11 @@ TEST(Cluster, migrateChangeThread) {
   std::vector<std::shared_ptr<ServerEntry>> servers;
   std::atomic<uint64_t> totalSendNum{0};
   std::atomic<uint64_t> totalReceiveNum{0};
+  // Declared after the counters so it runs while they are still alive.
+  const auto clearSync = MakeGuard([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
   SyncPoint::GetInstance()->EnableProcessing();
   SyncPoint::GetInstance()->SetCallBack(
     "ChunkMigrateSender::sendSnapshot::sendKeyNum", [&](void* arg) mutable {
@@ -1832,7 +1838,6 @@ TEST(Cluster, migrateChangeThread) {
   // migrate key num is right
   ASSERT_EQ(keysize1, keysize2);
   ASSERT_EQ(totalReceiveNum, totalSendNum);
-  SyncPoint::GetInstance()->DisableProcessing();
 
 #ifndef _WIN32
   for (auto svr : servers) {
@@ -4127,6 +4132,92 @@ TEST(Cluster2, saveNode) {
   }
 #endif
   restartServers.clear();
+}
+
+// Snapshot is sent, then sendBinlog waits on the sync point. The delete
+// and the following ZADD run in that window, through the real commands.
+TEST(Cluster, migrateCatchupSendsTtlDelete) {
+  uint32_t startPort = 16800;
+  uint32_t nodeNum = 3;
+  std::atomic<bool> binlogReached{false};
+
+  const auto guard = MakeGuard([&nodeNum] {
+    destroyCluster(nodeNum);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+  });
+
+  // beforeSend runs its callback, then waits until writesDone has passed.
+  SyncPoint::GetInstance()->LoadDependency({
+    {"Cluster.migrateCatchupSendsTtlDelete::writesDone",
+     "ChunkMigrateSender::sendBinlog::beforeSend"},
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+    "ChunkMigrateSender::sendBinlog::beforeSend",
+    [&](void*) { binlogReached.store(true); });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  auto servers = makeCluster(startPort);
+  // A failed assert must wake sendBinlog before the servers are stopped.
+  const auto releaseBinlog =
+    MakeGuard([] { SyncPoint::GetInstance()->LoadDependency({}); });
+  auto& srcNode = servers[0];
+  auto& dstNode = servers[1];
+
+  auto work1 = makeWorkLoad(srcNode);
+  auto work2 = makeWorkLoad(dstNode);
+
+  // mzk1 hashes to slot 3647, owned by node0 ({0..5461}).
+  const std::string key = "mzk1";
+  const uint32_t slot = 3647;
+  // Same pairs as the production crash. remove() looks up field1ScoreOld in
+  // RT_ZSET_H_ELE; pos 129 holds field2; the crashing ZADD writes
+  // field1ScoreNew.
+  const std::string field1 = "2124559836";
+  const std::string field1ScoreOld = "1796697018";
+  const std::string field1ScoreNew = "1796698328";
+  const std::string field2 = "1738075483";
+  const std::string field2Score = "1796698192";
+
+  EXPECT_EQ(work1.getStringResult({"zadd", key, field1ScoreOld, field1}),
+            ":1\r\n");
+  // The TTL makes the later DEL remove the TTL index in the same txn.
+  // Without it the delete stays on the data slot and migration sends it.
+  EXPECT_EQ(work1.getStringResult({"expire", key, "3600"}), ":1\r\n");
+
+  std::bitset<CLUSTER_SLOTS> bitmap;
+  bitmap.set(slot);
+  auto migrateResult = migrate(srcNode, dstNode, bitmap);
+  ASSERT_TRUE(migrateResult.ok()) << migrateResult.status().toString();
+
+  auto waitStart = msSinceEpoch();
+  while (!binlogReached.load() && msSinceEpoch() - waitStart < 60 * 1000) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(binlogReached.load());
+
+  // One element, still with a TTL. DEL enters partialDelSubKeys, the same
+  // path expireKeyIfNeeded takes for a small expired key: TTL index, then data.
+  EXPECT_EQ(work1.getStringResult({"del", key}), ":1\r\n");
+  EXPECT_EQ(work1.getStringResult({"zadd", key, field2Score, field2}),
+            ":1\r\n");
+  TEST_SYNC_POINT("Cluster.migrateCatchupSendsTtlDelete::writesDone");
+
+  waitMigrateTaskFinish(srcNode, dstNode, bitmap);
+
+  EXPECT_EQ(work2.getStringResult({"zadd", key, field1ScoreNew, field1}),
+            ":1\r\n");
+  auto score = work2.getStringResult({"zscore", key, field2});
+  EXPECT_NE(score.find(field2Score), std::string::npos) << score;
+
+#ifndef _WIN32
+  for (auto svr : servers) {
+    svr->stop();
+    LOG(INFO) << "stop " << svr->getParams()->port << " success";
+  }
+#endif
+  servers.clear();
 }
 
 }  // namespace tendisplus

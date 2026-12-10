@@ -4,8 +4,13 @@
 
 #include <fstream>
 #include <limits>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "rocksdb/filter_policy.h"
@@ -506,6 +511,103 @@ TEST(RocksKVStore, RepllogCursorV2) {
   }
   EXPECT_EQ(cnt, 1);
   testMaxBinlogId(kvstore);
+}
+
+uint32_t readChunk(RocksKVStore* kvstore, Session* sess, uint64_t binlogId) {
+  auto eTxn = kvstore->createTransaction(sess);
+  EXPECT_TRUE(eTxn.ok());
+  if (!eTxn.ok()) {
+    return 0;
+  }
+  std::unique_ptr<Transaction> txn = std::move(eTxn.value());
+  auto cursor = txn->createRepllogCursorV2(binlogId);
+  auto log = cursor->nextV2();
+  EXPECT_TRUE(log.ok());
+  uint32_t chunkId = 0;
+  if (log.ok()) {
+    chunkId = log.value().getReplLogValue().getChunkId();
+  }
+  EXPECT_TRUE(txn->commit().ok());
+  return chunkId;
+}
+
+TEST(RocksKVStore, ttlIndexKeepsDataSlotChunk) {
+  auto cfg = genParams();
+  EXPECT_TRUE(filesystem::create_directory("db"));
+  EXPECT_TRUE(filesystem::create_directory("log"));
+  const auto guard = MakeGuard([] {
+    filesystem::remove_all("./log");
+    filesystem::remove_all("./db");
+  });
+  auto blockCache =
+    rocksdb::NewLRUCache(cfg->rocksBlockcacheMB * 1024 * 1024LL, 4);
+  auto kvstore = std::make_unique<RocksKVStore>("0", cfg, blockCache);
+  LocalSessionGuard sg(nullptr);
+
+  uint32_t slot = 6369;
+  RecordKey dataKey(slot, 0, RecordType::RT_KV, "k", "");
+  RecordValue dataVal("v", RecordType::RT_KV, -1);
+  RecordKey ttlKey(
+    TTLINDEX_CHUNKID, TTLINDEX_DBID, RecordType::RT_TTL_INDEX, "ttl", "");
+  RecordValue ttlVal(RecordType::RT_TTL_INDEX);
+
+  // del writes the TTL index first, then the data key.
+  auto eTxn = kvstore->createTransaction(sg.getSession());
+  ASSERT_TRUE(eTxn.ok());
+  std::unique_ptr<Transaction> txn = std::move(eTxn.value());
+  ASSERT_TRUE(kvstore->delKV(ttlKey, txn.get()).ok());
+  ASSERT_TRUE(kvstore->delKV(dataKey, txn.get()).ok());
+  ASSERT_TRUE(txn->commit().ok());
+  EXPECT_EQ(readChunk(kvstore.get(), sg.getSession(), 1), slot);
+
+  // set writes the data key first, then the TTL index.
+  auto eTxn2 = kvstore->createTransaction(sg.getSession());
+  ASSERT_TRUE(eTxn2.ok());
+  std::unique_ptr<Transaction> txn2 = std::move(eTxn2.value());
+  ASSERT_TRUE(kvstore->setKV(dataKey, dataVal, txn2.get()).ok());
+  ASSERT_TRUE(kvstore->setKV(ttlKey, ttlVal, txn2.get()).ok());
+  ASSERT_TRUE(txn2->commit().ok());
+  EXPECT_EQ(readChunk(kvstore.get(), sg.getSession(), 2), slot);
+
+  // Two data slots in one txn are still CHUNKID_MULTI.
+  auto eTxn3 = kvstore->createTransaction(sg.getSession());
+  ASSERT_TRUE(eTxn3.ok());
+  std::unique_ptr<Transaction> txn3 = std::move(eTxn3.value());
+  ASSERT_TRUE(kvstore->setKV(dataKey, dataVal, txn3.get()).ok());
+  RecordKey otherKey(slot + 1, 0, RecordType::RT_KV, "k2", "");
+  ASSERT_TRUE(kvstore->setKV(otherKey, dataVal, txn3.get()).ok());
+  ASSERT_TRUE(kvstore->setKV(ttlKey, ttlVal, txn3.get()).ok());
+  ASSERT_TRUE(txn3->commit().ok());
+  EXPECT_EQ(readChunk(kvstore.get(), sg.getSession(), 3),
+            Transaction::CHUNKID_MULTI);
+}
+
+TEST(RocksKVStore, deleteRangeKeepsDataSlotChunk) {
+  auto cfg = genParams();
+  EXPECT_TRUE(filesystem::create_directory("db"));
+  EXPECT_TRUE(filesystem::create_directory("log"));
+  const auto guard = MakeGuard([] {
+    filesystem::remove_all("./log");
+    filesystem::remove_all("./db");
+  });
+  auto blockCache =
+    rocksdb::NewLRUCache(cfg->rocksBlockcacheMB * 1024 * 1024LL, 4);
+  auto kvstore = std::make_unique<RocksKVStore>("0", cfg, blockCache);
+  LocalSessionGuard sg(nullptr);
+
+  uint32_t slot = 6369;
+  RecordKey start(slot, 0, RecordType::RT_HASH_ELE, "k", "", 0);
+  RecordKey end(slot, 0, RecordType::RT_HASH_ELE, "k", "", UINT64_MAX);
+  ASSERT_TRUE(kvstore->deleteRange(start.prefixPk(), end.prefixPk()).ok());
+  EXPECT_EQ(readChunk(kvstore.get(), sg.getSession(), 1), slot);
+
+  // GC deletes [slot, slotEnd+1) and must stay CHUNKID_DEL_RANGE.
+  RecordKey gcBegin(slot, 0, RecordType::RT_INVALID, "", "");
+  RecordKey gcEnd(slot + 2, 0, RecordType::RT_INVALID, "", "");
+  ASSERT_TRUE(
+    kvstore->deleteRange(gcBegin.prefixChunkid(), gcEnd.prefixChunkid()).ok());
+  EXPECT_EQ(readChunk(kvstore.get(), sg.getSession(), 2),
+            Transaction::CHUNKID_DEL_RANGE);
 }
 
 void cursorVisibleRoutine(RocksKVStore* kvstore) {

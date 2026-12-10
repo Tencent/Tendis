@@ -134,11 +134,16 @@ void testAll(std::shared_ptr<ServerEntry> svr);
 
 class WorkLoad {
  public:
-  WorkLoad(TestServer server, TestSession session)
-    : _session(session), _max_key_len(32) {}
+  // ctx keeps the session socket's io_context alive when WorkLoad is returned
+  // from makeWorkLoad. Callers that own the context themselves pass nullptr.
+  // _ctx is declared before the sessions so it outlives their sockets.
+  WorkLoad(TestServer server,
+           TestSession session,
+           std::shared_ptr<asio::io_context> ctx = nullptr)
+    : _ctx(std::move(ctx)), _session(std::move(session)), _max_key_len(32) {}
 
   void init() {
-    std::srand((uint32_t)msSinceEpoch());
+    std::srand(static_cast<uint32_t>(msSinceEpoch()));
   }
   KeysWritten writeWork(RecordType,
                         uint32_t count,
@@ -173,10 +178,15 @@ class WorkLoad {
   Expected<std::string> runCommand(const std::vector<std::string>& args);
 
  private:
+  std::shared_ptr<asio::io_context> _ctx;
   TestSession _session;
   uint32_t _max_key_len;
   std::map<std::string, TestSession> _clusterSessions;
 };
+
+// Creates the io_context, session, and calls init(). The returned WorkLoad
+// owns the io_context.
+WorkLoad makeWorkLoad(const std::shared_ptr<ServerEntry>& server);
 
 void waitSlaveCatchup(const std::shared_ptr<ServerEntry>& master,
                       const std::shared_ptr<ServerEntry>& slave);
