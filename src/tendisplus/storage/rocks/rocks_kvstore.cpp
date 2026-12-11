@@ -394,6 +394,20 @@ std::string RocksTxn::getKVStoreId() const {
 }
 
 void RocksTxn::setChunkId(uint32_t chunkId) {
+  // The TTL index lives in its own chunk. del/expire updates that index and
+  // the data key in one txn. Keep the data slot: otherwise the binlog is
+  // marked CHUNKID_MULTI and SendSlotsBinlog drops it (chunk > 16383), while
+  // a later write of the same key is still sent.
+  if (chunkId == TTLINDEX_CHUNKID) {
+    if (_chunkId == Transaction::CHUNKID_UNINITED) {
+      _chunkId = chunkId;
+    }
+    return;
+  }
+  if (_chunkId == TTLINDEX_CHUNKID && chunkId < LUASCRIPT_CHUNKID) {
+    _chunkId = chunkId;
+    return;
+  }
   if (_chunkId == Transaction::CHUNKID_UNINITED) {
     _chunkId = chunkId;
   } else if (chunkId == Transaction::CHUNKID_FLUSH) {
@@ -519,6 +533,23 @@ Status RocksTxn::delKV(const std::string& key, const uint64_t ts) {
   return {ErrorCodes::ERR_OK, ""};
 }
 
+// A big-key deleteRange covers one key, so both bounds share its slot.
+// GC and SCRIPT FLUSH use different chunk ids on the two bounds and stay
+// CHUNKID_DEL_RANGE, which slot migration does not send.
+uint32_t deleteRangeBinlogChunk(const std::string& begin,
+                                const std::string& end) {
+  if (begin.size() <= RecordKey::getHdrSize() ||
+      end.size() <= RecordKey::getHdrSize()) {
+    return Transaction::CHUNKID_DEL_RANGE;
+  }
+  uint32_t beginChunk = RecordKey::decodeChunkId(begin);
+  uint32_t endChunk = RecordKey::decodeChunkId(end);
+  if (beginChunk == endChunk && beginChunk < CLUSTER_SLOTS) {
+    return beginChunk;
+  }
+  return Transaction::CHUNKID_DEL_RANGE;
+}
+
 Status RocksTxn::addDeleteRangeBinlog(const std::string& begin,
                                       const std::string& end) {
   if (_replOnly) {
@@ -527,7 +558,7 @@ Status RocksTxn::addDeleteRangeBinlog(const std::string& begin,
 
   if (_store->enableRepllog()) {
     INVARIANT_D(_store->dbId() != CATALOG_NAME);
-    setChunkId(Transaction::CHUNKID_DEL_RANGE);
+    setChunkId(deleteRangeBinlogChunk(begin, end));
     if (_replLogValues.size() >= 1) {
       LOG(WARNING) << "deleteRange too big binlog size, begin:" << begin
                    << " end:" << end;
@@ -548,7 +579,7 @@ Status RocksTxn::addDeleteFilesInRangeBinlog(const std::string& begin,
 
   if (_store->enableRepllog()) {
     INVARIANT_D(_store->dbId() != CATALOG_NAME);
-    setChunkId(Transaction::CHUNKID_DEL_RANGE);
+    setChunkId(deleteRangeBinlogChunk(begin, end));
     ReplLogValueEntryV2 logVal(include_end
                                  ? ReplOp::REPL_OP_DEL_FILES_INCLUDE_END
                                  : ReplOp::REPL_OP_DEL_FILES_EXCLUDE_END,

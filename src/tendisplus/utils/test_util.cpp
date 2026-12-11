@@ -225,6 +225,14 @@ std::shared_ptr<NetSession> makeSession(std::shared_ptr<ServerEntry> server,
     server, std::move(socket), 0, false, nullptr, nullptr);
 }
 
+WorkLoad makeWorkLoad(const std::shared_ptr<ServerEntry>& server) {
+  auto ctx = std::make_shared<asio::io_context>();
+  auto sess = makeSession(server, ctx);
+  WorkLoad work(server, sess, ctx);
+  work.init();
+  return work;
+}
+
 std::string randomKey(size_t maxlen) {
   std::string key;
 

@@ -4,6 +4,7 @@
 
 #include "tendisplus/cluster/migrate_sender.h"
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <utility>
@@ -13,6 +14,7 @@
 #include "tendisplus/replication/repl_util.h"
 #include "tendisplus/utils/invariant.h"
 #include "tendisplus/utils/scopeguard.h"
+#include "tendisplus/utils/sync_point.h"
 #include "tendisplus/utils/time.h"
 
 namespace tendisplus {
@@ -520,6 +522,10 @@ Status ChunkMigrateSender::catchupBinlog(uint64_t end) {
 }
 
 Status ChunkMigrateSender::sendBinlog() {
+  // Snapshot is already on the target. Binlog has not been read yet.
+  // A test can hold this point until its writes are done.
+  TEST_SYNC_POINT("ChunkMigrateSender::sendBinlog::beforeSend");
+
   PStore kvstore = _dbWithLock->store;
   uint32_t distance = _svr->getParams()->migrateDistance;
   uint16_t iterNum = _svr->getParams()->migrateBinlogIter;
